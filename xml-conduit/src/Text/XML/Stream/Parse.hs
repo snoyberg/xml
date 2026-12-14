@@ -176,6 +176,7 @@ import           Data.XML.Types               (Content (..), Event (..),
                                                ExternalID (..),
                                                Instruction (..), Name (..))
 import           Prelude                      hiding (takeWhile)
+import           Text.XML.Stream.FastToken
 import           Text.XML.Stream.Token
 
 -- $setup
@@ -497,8 +498,14 @@ conduitToken settings = next (Position 1 1 0)
     next !pos = await >>= maybe (return ()) (\c ->
       if T.null c then next pos else start pos c)
 
-    -- Start a token at the beginning of @c@.
-    start !pos c = step pos [c] (AT.parse p c)
+    -- Start a token at the beginning of @c@, reading it directly if it
+    -- is a simple one.
+    start !pos c =
+      case fastToken pos c of
+        Just (tok, pos', rest) -> do
+          yield (PositionRange pos pos', tok)
+          if T.null rest then next pos' else start pos' rest
+        Nothing -> step pos [c] (AT.parse p c)
 
     -- Continue the token that starts at @pos@.  @fed@ holds the chunks
     -- given to the parser so far, most recent first.
@@ -530,15 +537,6 @@ conduitToken settings = next (Position 1 1 0)
       let input = T.concat (reverse fed)
           used = T.take (T.length input - T.length rest) input
        in throwM $ ParseError contexts msg (advance used pos)
-
--- | Move a position past some text, counting lines and columns as
--- conduit-extra does.
-advance :: Text -> Position -> Position
-advance t pos = T.foldl' f pos t
-  where
-    f (Position l c o) ch
-      | ch == '\n' = Position (l + 1) 1 (o + 1)
-      | otherwise  = Position l (c + 1) (o + 1)
 
 parseToken :: ParseSettings -> Parser Token
 parseToken settings = do
@@ -678,22 +676,7 @@ parseName =
     name i1 (Just i2) = TName (Just i1) i2
 
 parseIdent :: Parser Text
-parseIdent = takeWhile1 valid <?> "identifier"
-  where
-    valid '&'  = False
-    valid '<'  = False
-    valid '>'  = False
-    valid ':'  = False
-    valid '?'  = False
-    valid '='  = False
-    valid '"'  = False
-    valid '\'' = False
-    valid '/'  = False
-    valid ';'  = False
-    valid '#'  = False
-    valid '['  = False
-    valid ']'  = False
-    valid c    = not $ isXMLSpace c
+parseIdent = takeWhile1 isNameChar <?> "identifier"
 
 parseContent :: ParseSettings
              -> Bool -- break on double quote
@@ -787,12 +770,7 @@ parseContent (ParseSettings decodeEntities _ decodeIllegalCharacters _ _) breakD
   -- Check whether a character is valid text content (e.g. not a <)
   -- OR a carriage return. The latter is used above in parseTextContent
   -- to normalize line endings.
-  valid '"'  = not breakDouble
-  valid '\'' = not breakSingle
-  valid '&'  = False -- amp
-  valid '<'  = False -- lt
-  valid '\r' = False
-  valid _    = True
+  valid = isTextChar breakDouble breakSingle
 
 -- | Is this codepoint a valid XML character? See
 -- <https://www.w3.org/TR/xml/#charsets>. This is proudly XML 1.0 only.
@@ -814,19 +792,6 @@ toValidXmlChar n
 
 skipSpace :: Parser ()
 skipSpace = skipWhile isXMLSpace
-
--- | Determines whether a character is an XML white space. The list of
--- white spaces is given by
---
--- >  S ::= (#x20 | #x9 | #xD | #xA)+
---
--- in <http://www.w3.org/TR/2008/REC-xml-20081126/#sec-common-syn>.
-isXMLSpace :: Char -> Bool
-isXMLSpace ' '  = True
-isXMLSpace '\t' = True
-isXMLSpace '\r' = True
-isXMLSpace '\n' = True
-isXMLSpace _    = False
 
 newline :: Parser ()
 newline = void $ (char '\r' >> char '\n') <|> char '\n'

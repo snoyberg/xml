@@ -68,7 +68,10 @@ main = hspec $ do
             parseChunks ["<?xml version=\"1.0\"?>\r", "<r/>"]
                 `shouldBe` parseChunks ["<?xml version=\"1.0\"?>\r<r/>"]
         -- Events, positions and errors must not depend on how the input
-        -- is split into chunks.
+        -- is split into chunks.  With one-character chunks no token is
+        -- ever complete within a chunk, so the tokenizer's fast path for
+        -- simple tokens is never used: this compares it against the
+        -- attoparsec parser.
         modifyMaxSuccess (const 2000) $ do
             prop "gives the same events with one-character chunks" $
                 forAll genXmlish $ \t ->

@@ -41,7 +41,8 @@ library
                      Text.XML.Cursor
                      Text.XML.Cursor.Generic
                      Text.XML
-    other-modules:   Text.XML.Stream.Token
+    other-modules:   Text.XML.Stream.FastToken
+                     Text.XML.Stream.Token
     ghc-options:     -Wall
     hs-source-dirs:  src
     default-language: Haskell2010
