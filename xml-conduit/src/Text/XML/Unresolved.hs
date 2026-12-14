@@ -205,26 +205,28 @@ elementFromEvents :: MonadThrow m => ConduitT P.EventPos o m (Maybe Element)
 elementFromEvents = goE
   where
     goE = do
-        x <- CL.peek
+        x <- await
         case x of
             Just (_, EventBeginElement n as) -> Just <$> goE' n as
-            _                                -> return Nothing
-    goE' n as = do
-        CL.drop 1
-        ns <- manyTries goN
-        y <- CL.head
-        if fmap snd y == Just (EventEndElement n)
-            then return $ Element n as $ compressNodes ns
-            else lift $ throwM $ MissingEndElement n y
-    goN = do
-        x <- CL.peek
-        case x of
-            Just (_, EventBeginElement n as) -> (Just . NodeElement) <$> goE' n as
-            Just (_, EventInstruction i) -> dropReturn $ Just $ NodeInstruction i
-            Just (_, EventContent c) -> dropReturn $ Just $ NodeContent c
-            Just (_, EventComment t) -> dropReturn $ Just $ NodeComment t
-            Just (_, EventCDATA t) -> dropReturn $ Just $ NodeContent $ ContentText t
-            _ -> return Nothing
+            Just y                           -> leftover y >> return Nothing
+            Nothing                          -> return Nothing
+    -- Collect the children of an element, then check its end tag.
+    -- One 'await' per event, rather than a 'CL.peek' and a 'CL.drop'.
+    goE' n as = goN id
+      where
+        goN front = do
+            y <- await
+            case y of
+                Just (_, EventBeginElement n' as') -> do
+                    e <- goE' n' as'
+                    goN (front . (NodeElement e :))
+                Just (_, EventInstruction i) -> goN (front . (NodeInstruction i :))
+                Just (_, EventContent c) -> goN (front . (NodeContent c :))
+                Just (_, EventComment t) -> goN (front . (NodeComment t :))
+                Just (_, EventCDATA t) -> goN (front . (NodeContent (ContentText t) :))
+                _ | fmap snd y == Just (EventEndElement n) ->
+                      return $ Element n as $ compressNodes $ front []
+                  | otherwise -> lift $ throwM $ MissingEndElement n y
 
 -- | Render a document into events.
 toEvents :: Document -> [Event]
