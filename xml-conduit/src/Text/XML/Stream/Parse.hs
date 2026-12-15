@@ -159,7 +159,8 @@ import qualified Data.ByteString              as S
 import qualified Data.ByteString.Lazy         as L
 import qualified Data.ByteString.Builder      as Builder
 import           Data.Char                    (isSpace)
-import           Data.Conduit.Attoparsec      (PositionRange, conduitParser)
+import           Data.Conduit.Attoparsec      (ParseError (..), Position (..),
+                                               PositionRange (..))
 import qualified Data.Conduit.Text            as CT
 import           Data.Default           (Default (..))
 import           Data.List                    (foldl', intercalate)
@@ -480,8 +481,64 @@ instance Default ParseSettings where
         , psIgnoreInternalEntityDeclarations = False
         }
 
+-- | Tokenize a stream of text.  Like @conduitParser . parseToken@, but
+-- keeps parsing the rest of the current chunk instead of handing it back
+-- to the conduit after every token.
+--
+-- Positions are computed from the text each token consumed, using
+-- attoparsec's 'AT.match', so they do not depend on how the input is
+-- split into chunks.
 conduitToken :: MonadThrow m => ParseSettings -> ConduitT T.Text (PositionRange, Token) m ()
-conduitToken = conduitParser . parseToken
+conduitToken settings = next (Position 1 1 0)
+  where
+    p = AT.match (parseToken settings)
+
+    -- Wait for input to start the next token at @pos@.
+    next !pos = await >>= maybe (return ()) (\c ->
+      if T.null c then next pos else start pos c)
+
+    -- Start a token at the beginning of @c@.
+    start !pos c = step pos [c] (AT.parse p c)
+
+    -- Continue the token that starts at @pos@.  @fed@ holds the chunks
+    -- given to the parser so far, most recent first.
+    step !pos fed res =
+      case res of
+        AT.Done rest (used, tok) -> do
+          let pos' = advance used pos
+          yield (PositionRange pos pos', tok)
+          if T.null rest then next pos' else start pos' rest
+        AT.Partial k -> await >>= maybe (end pos fed (AT.feed (k T.empty) T.empty)) (\c ->
+          if T.null c then step pos fed res else step pos (c : fed) (k c))
+        AT.Fail rest contexts msg -> failAt pos fed rest contexts msg
+
+    -- The input has ended, and the parser has been told so.
+    end !pos fed res =
+      case res of
+        AT.Done rest (used, tok) -> do
+          let pos' = advance used pos
+          yield (PositionRange pos pos', tok)
+          if T.null rest
+             then return ()
+             else end pos' [rest] (AT.feed (AT.parse p rest) T.empty)
+        AT.Partial _ -> throwM DivergentParser
+        AT.Fail rest contexts msg -> failAt pos fed rest contexts msg
+
+    -- Report a parse error where the parser stopped: @rest@ is the
+    -- unconsumed end of the input it was given.
+    failAt pos fed rest contexts msg =
+      let input = T.concat (reverse fed)
+          used = T.take (T.length input - T.length rest) input
+       in throwM $ ParseError contexts msg (advance used pos)
+
+-- | Move a position past some text, counting lines and columns as
+-- conduit-extra does.
+advance :: Text -> Position -> Position
+advance t pos = T.foldl' f pos t
+  where
+    f (Position l c o) ch
+      | ch == '\n' = Position (l + 1) 1 (o + 1)
+      | otherwise  = Position l (c + 1) (o + 1)
 
 parseToken :: ParseSettings -> Parser Token
 parseToken settings = do
