@@ -1,14 +1,18 @@
 {-# LANGUAGE DeriveDataTypeable #-}
 {-# LANGUAGE OverloadedStrings  #-}
 
-import           Control.Exception            (Exception, toException,
-                                               fromException)
+import           Control.Exception            (Exception, SomeException,
+                                               toException, fromException)
 import           Control.Monad.IO.Class       (liftIO)
 import qualified Data.ByteString.Char8        as S
 import qualified Data.ByteString.Lazy.Char8   as L
 import           Data.Typeable                (Typeable)
 import           Data.XML.Types
 import           Test.Hspec
+import           Test.Hspec.QuickCheck        (modifyMaxSuccess, prop)
+import           Test.QuickCheck              (Gen, choose, elements,
+                                               forAll, frequency, listOf,
+                                               listOf1, oneof, scale, (===))
 import           Test.HUnit                   hiding (Test)
 import qualified Text.XML                     as Res
 import qualified Text.XML.Cursor              as Cu
@@ -58,6 +62,24 @@ main = hspec $ do
         it "escapes <>'\"& as necessary" caseEscapesAsNecessary
         it "preserves the order of attributes" casePreservesAttrOrder
         context "correctly parses hexadecimal entities" hexEntityParsing
+        it "gives positions that do not depend on chunk boundaries" $
+            -- The parser looks past the carriage return for a line feed,
+            -- across the chunk boundary, and then backtracks.
+            parseChunks ["<?xml version=\"1.0\"?>\r", "<r/>"]
+                `shouldBe` parseChunks ["<?xml version=\"1.0\"?>\r<r/>"]
+        -- Events, positions and errors must not depend on how the input
+        -- is split into chunks.  With one-character chunks no token is
+        -- ever complete within a chunk, so the tokenizer's fast path for
+        -- simple tokens is never used: this compares it against the
+        -- attoparsec parser.
+        modifyMaxSuccess (const 2000) $ do
+            prop "gives the same events with one-character chunks" $
+                forAll genXmlish $ \t ->
+                    parseChunks (T.chunksOf 1 t) === parseChunks [t]
+            prop "gives the same events however the input is split" $
+                forAll genXmlish $ \t ->
+                forAll (listOf1 (choose (1, 8))) $ \ns ->
+                    parseChunks (splitText ns t) === parseChunks [t]
         it "normalizes line endings" crlfToLfConversion
         it "normalizes \\r at the end of a content" crlfToLfConversionCrAtEnd
         it "normalizes multiple \\rs and \\r\\ns" crlfToLfConversionCrCrCr
@@ -1155,3 +1177,76 @@ streamRender = do
         , "..."
         , "</foo>"
         ]
+
+-- | All events with their positions, or the error.
+parseChunks :: [Text] -> Either String [P.EventPos]
+parseChunks chunks =
+    either (Left . show) Right
+      (runConduit (yieldMany chunks .| P.parseTextPos def .| sinkList)
+         :: Either SomeException [P.EventPos])
+
+-- | Split text into pieces of the given sizes, repeating the sizes.
+splitText :: [Int] -> Text -> [Text]
+splitText ns = go (cycle ns)
+  where
+    go (n:rest) t
+      | T.null t = []
+      | otherwise = let (a, b) = T.splitAt n t in a : go rest b
+    go [] t = [t]
+
+-- | Text that looks like XML: mostly well-formed, with occasional
+-- mistakes, and with the spacing, quoting, references and line endings
+-- that tokens can have.
+genXmlish :: Gen Text
+genXmlish = do
+    prolog <- elements
+        [ "", "<?xml version=\"1.0\"?>\n", "<!DOCTYPE r>"
+        , "<!DOCTYPE r [<!ENTITY foo \"bar\">]>" ]
+    -- Short inputs, so that one malformed piece does not hide the rest.
+    body <- T.concat <$> scale (min 12) (listOf piece)
+    wrap <- elements [True, True, False]
+    return $ prolog <> (if wrap then "<r xmlns:w=\"v\">" <> body <> "</r>" else body)
+  where
+    piece = frequency
+        [ (4, startTag), (3, endTag), (4, textPiece), (1, misc) ]
+    sometimes good bad = frequency [ (30, elements good), (1, elements bad) ]
+    name = sometimes
+        [ "a", "b", "w:val", "w:p", "\233", "ns:\233", "_x", "a-b", "a.b"
+        , "xml:lang" ]
+        [ "a:b:c", ":a", "a:", "" ]
+    space = elements [ "", "", " ", "  ", "\t", "\n", "\r\n", "\r" ]
+    space1 = elements [ " ", "  ", "\t", "\n", "\r\n", "\r" ]
+    startTag = do
+        sp <- elements [ "", "", " " ]
+        n <- name
+        as <- T.concat <$> scale (min 3) (listOf attr)
+        sp' <- space
+        close <- sometimes [ ">", "/>", "/ >", " >" ] [ "", "?>" ]
+        return $ "<" <> sp <> n <> as <> sp' <> close
+    attr = do
+        sp <- space1
+        n <- name
+        eq <- sometimes [ "=", " = ", "\n=" ] [ "" ]
+        q <- elements [ "\"", "'" ]
+        v <- sometimes
+            [ "", "x", "a b", "&amp;", "&lt;x", "a&#65;b", "\r\nz", "x&foo;"
+            , "a]b", "\233\20013", "a>b" ]
+            [ "it's", "say \"hi\"", "<", "a<b", "&", "&#;" ]
+        q' <- frequency [ (19, return q), (1, return "") ]
+        return $ sp <> n <> eq <> q <> v <> q'
+    endTag = do
+        sp <- elements [ "", "", " " ]
+        n <- name
+        sp' <- space
+        close <- sometimes [ ">" ] [ "", " x>" ]
+        return $ "</" <> sp <> n <> sp' <> close
+    textPiece = oneof
+        [ sometimes
+            [ "hello", "a b\nc", "x\r\ny", "x\ry", "&amp;", "&#65;", "&#x1F600;"
+            , "&foo;", "]]>", "\"q\"", "'", "\233", "\t", ">" ]
+            [ "&", "&#;", "&#xZ;" ]
+        , T.pack <$> listOf (elements "ab \n")
+        ]
+    misc = sometimes
+        [ "<!-- c -->", "<![CDATA[x<y]]>", "<?pi x?>" ]
+        [ "<!-- unclosed", "<![CDATA[x" ]
