@@ -41,7 +41,8 @@ library
                      Text.XML.Cursor
                      Text.XML.Cursor.Generic
                      Text.XML
-    other-modules:   Text.XML.Stream.Token
+    other-modules:   Text.XML.Stream.FastToken
+                     Text.XML.Stream.Token
     ghc-options:     -Wall
     hs-source-dirs:  src
     default-language: Haskell2010
@@ -58,6 +59,7 @@ test-suite unit
                           , xml-conduit
                           , hspec >= 1.3
                           , HUnit
+                          , QuickCheck
                           , xml-types >= 0.3.1
                           , conduit
                           , conduit-extra
