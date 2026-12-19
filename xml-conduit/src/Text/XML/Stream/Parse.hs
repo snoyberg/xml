@@ -159,7 +159,9 @@ import qualified Data.ByteString              as S
 import qualified Data.ByteString.Lazy         as L
 import qualified Data.ByteString.Builder      as Builder
 import           Data.Char                    (isSpace)
-import           Data.Conduit.Attoparsec      (PositionRange, conduitParser)
+import           Data.Conduit.Attoparsec      (ParseError (..), Position (..),
+                                               PositionRange (..),
+                                               sinkParserEither)
 import qualified Data.Conduit.Text            as CT
 import           Data.Default           (Default (..))
 import           Data.List                    (foldl', intercalate)
@@ -175,6 +177,7 @@ import           Data.XML.Types               (Content (..), Event (..),
                                                ExternalID (..),
                                                Instruction (..), Name (..))
 import           Prelude                      hiding (takeWhile)
+import           Text.XML.Stream.FastToken
 import           Text.XML.Stream.Token
 
 -- $setup
@@ -480,8 +483,39 @@ instance Default ParseSettings where
         , psIgnoreInternalEntityDeclarations = False
         }
 
+-- | Tokenize a stream of text.
+--
+-- Simple tokens are read directly from the current chunk by 'fastToken'.
+-- Any other token is parsed with 'parseToken', through conduit-extra.
 conduitToken :: MonadThrow m => ParseSettings -> ConduitT T.Text (PositionRange, Token) m ()
-conduitToken = conduitParser . parseToken
+conduitToken settings = next (Position 1 1 0)
+  where
+    p = AT.match (parseToken settings)
+
+    next !pos = await >>= maybe (return ()) (fast pos)
+
+    -- Read simple tokens from the chunk @c@, which starts at @pos@.
+    fast !pos c =
+      case fastToken pos c of
+        Just (tok, pos', rest) -> do
+          yield (PositionRange pos pos', tok)
+          if T.null rest then next pos' else fast pos' rest
+        Nothing -> leftover c >> slow pos
+
+    -- Parse one token with attoparsec.
+    slow !pos = sinkParserEither p >>= \res -> case res of
+      Right (used, tok) -> do
+        let pos' = advance used pos
+        yield (PositionRange pos pos', tok)
+        next pos'
+      Left (ParseError contexts msg errPos) ->
+        throwM $ ParseError contexts msg (from pos errPos)
+      Left e -> throwM e
+
+    -- A position counted from the start of the token, made absolute.
+    from (Position l c o) (Position l' c' o')
+      | l' == 1   = Position l (c + c' - 1) (o + o')
+      | otherwise = Position (l + l' - 1) c' (o + o')
 
 parseToken :: ParseSettings -> Parser Token
 parseToken settings = do
@@ -621,22 +655,7 @@ parseName =
     name i1 (Just i2) = TName (Just i1) i2
 
 parseIdent :: Parser Text
-parseIdent = takeWhile1 valid <?> "identifier"
-  where
-    valid '&'  = False
-    valid '<'  = False
-    valid '>'  = False
-    valid ':'  = False
-    valid '?'  = False
-    valid '='  = False
-    valid '"'  = False
-    valid '\'' = False
-    valid '/'  = False
-    valid ';'  = False
-    valid '#'  = False
-    valid '['  = False
-    valid ']'  = False
-    valid c    = not $ isXMLSpace c
+parseIdent = takeWhile1 isNameChar <?> "identifier"
 
 parseContent :: ParseSettings
              -> Bool -- break on double quote
@@ -730,12 +749,7 @@ parseContent (ParseSettings decodeEntities _ decodeIllegalCharacters _ _) breakD
   -- Check whether a character is valid text content (e.g. not a <)
   -- OR a carriage return. The latter is used above in parseTextContent
   -- to normalize line endings.
-  valid '"'  = not breakDouble
-  valid '\'' = not breakSingle
-  valid '&'  = False -- amp
-  valid '<'  = False -- lt
-  valid '\r' = False
-  valid _    = True
+  valid = isTextChar breakDouble breakSingle
 
 -- | Is this codepoint a valid XML character? See
 -- <https://www.w3.org/TR/xml/#charsets>. This is proudly XML 1.0 only.
@@ -757,19 +771,6 @@ toValidXmlChar n
 
 skipSpace :: Parser ()
 skipSpace = skipWhile isXMLSpace
-
--- | Determines whether a character is an XML white space. The list of
--- white spaces is given by
---
--- >  S ::= (#x20 | #x9 | #xD | #xA)+
---
--- in <http://www.w3.org/TR/2008/REC-xml-20081126/#sec-common-syn>.
-isXMLSpace :: Char -> Bool
-isXMLSpace ' '  = True
-isXMLSpace '\t' = True
-isXMLSpace '\r' = True
-isXMLSpace '\n' = True
-isXMLSpace _    = False
 
 newline :: Parser ()
 newline = void $ (char '\r' >> char '\n') <|> char '\n'
